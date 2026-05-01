@@ -33,7 +33,7 @@ Each GitHub Copilot CLI session runs in **complete isolation**. If you have term
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-1. **Auto-registration**: When a Copilot CLI session starts, the extension registers it in the `agent_sessions` table with its workspace name (derived from the git repo root).
+1. **Auto-registration**: When the extension loads, it immediately registers the session in the `agent_sessions` table with its workspace name (derived from the git repo root). This happens at load time — not when the first user message arrives — so the agent is visible in the mesh right away.
 2. **Heartbeat**: Every 10 seconds, each session updates its heartbeat. Sessions with no heartbeat for 10+ minutes are marked `stopped`.
 3. **Message passing**: Sessions insert messages into `agent_messages`. The recipient's polling loop picks them up and routes them via `session.send()` for the LLM to process.
 4. **Threading**: Replies are linked to original messages via `original_message_id`. Follow-up messages within 10 minutes are auto-threaded.
@@ -71,7 +71,7 @@ That's it. No `npm install`, no config files, no environment variables. The SQLi
 
 After restarting, you should see in the CLI output:
 ```
-🌐 Agent mesh: registered as "my-repo" — polling every 10s
+🌐 Agent mesh: registered as "my-repo" — polling every 10s (early registration)
 ```
 
 And the `get_agents`, `send_message`, `reply_to_message`, and `get_message` tools will be available.
@@ -270,7 +270,8 @@ The extension uses Copilot CLI extension hooks for lifecycle management and cont
 
 | Hook | Purpose |
 |------|---------|
-| `onSessionStart` | Auto-register, clean stale sessions, start polling, inject peer list into context |
+| *(load time)* | Auto-register, clean stale sessions, start polling (runs immediately when extension loads) |
+| `onSessionStart` | Re-register if cwd differs from initial detection, inject peer list into context |
 | `onSessionEnd` | Stop polling, mark session as stopped |
 | `onPostToolUse` | Inject contextual guidance after tool calls (e.g., "don't wait for replies, they arrive automatically") |
 

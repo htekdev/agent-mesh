@@ -1,9 +1,8 @@
 // Extension: agent-mesh
 // Cross-session agent communication mesh via SQLite IPC
-// https://github.com/htekdev/agent-mesh
-//
-// Zero external dependencies — uses node:sqlite (Node.js 22+)
-// Install: copy this folder to ~/.copilot/extensions/agent-mesh/
+// Spec: data/specs/multi-agent-orchestration-v2.md
+// NOTE: Phase 2 concern — no cross-session trust boundary enforcement.
+// All sessions currently trusted equally (same user, same machine). (#12)
 
 import { joinSession } from "@github/copilot-sdk/extension";
 import { join, dirname } from "node:path";
@@ -25,13 +24,14 @@ try {
         },
         tools: [],
     });
+    // Stop here — extension is a no-op stub
     throw new Error("node:sqlite not available — agent-mesh requires Node.js 22+");
 }
 
 // ─── Configuration ───────────────────────────────────────────────
 const POLL_INTERVAL_MS = 10_000; // 10 seconds
 const MAX_MESSAGES_PER_POLL = 5; // Prevent message storms
-const MAX_MESSAGE_SIZE = 10240; // 10KB content limit per message
+const MAX_MESSAGE_SIZE = 10240; // 10KB content limit per message (#8)
 
 // DB co-located with the extension file itself
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -85,6 +85,88 @@ db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_original ON agent_messages(orig
 let currentSessionId = null;
 let pollTimer = null;
 
+// ─── Early Registration Helper ───────────────────────────────────
+// Derives repo/cwd/description from process context (no hook needed)
+function deriveSessionContext() {
+    const cwd = process.cwd();
+    // Walk up to find git repo root, fallback to cwd basename
+    let repoRoot = cwd;
+    let searchDir = cwd;
+    while (searchDir) {
+        if (existsSync(join(searchDir, ".git"))) {
+            repoRoot = searchDir;
+            break;
+        }
+        const parent = dirname(searchDir);
+        if (parent === searchDir) break; // filesystem root
+        searchDir = parent;
+    }
+    const repo = repoRoot.split(/[\\/]/).pop() || "unknown";
+
+    // Derive agent description from copilot-instructions.md (best-effort)
+    let agentDescription = repo;
+    try {
+        const instrPath = join(cwd, ".github", "copilot-instructions.md");
+        if (existsSync(instrPath)) {
+            const firstLine = readFileSync(instrPath, "utf-8")
+                .split("\n")
+                .find((l) => l.trim());
+            if (firstLine)
+                agentDescription = firstLine
+                    .replace(/^#+\s*/, "")
+                    .trim()
+                    .slice(0, 200);
+        }
+    } catch {
+        /* best-effort */
+    }
+
+    return { cwd, repo, agentDescription };
+}
+
+function registerSession(sessionId, cwd, repo, agentDescription) {
+    const now = new Date().toISOString();
+    db.prepare(`
+        INSERT INTO agent_sessions (session_id, agent_name, agent_description, cwd, repo, status, registered_at, last_heartbeat)
+        VALUES (?, ?, ?, ?, ?, 'active', ?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET
+            agent_name = excluded.agent_name,
+            agent_description = excluded.agent_description,
+            cwd = excluded.cwd,
+            repo = excluded.repo,
+            status = 'active',
+            last_heartbeat = excluded.last_heartbeat
+    `).run(sessionId, repo, agentDescription, cwd, repo, now, now);
+}
+
+function cleanupStaleData(sessionId) {
+    // Clean up stale sessions (no heartbeat in 10+ minutes)
+    const tenMinutesAgo = new Date(Date.now() - 600 * 1000).toISOString();
+    db.prepare(`
+        UPDATE agent_sessions SET status = 'stopped'
+        WHERE status = 'active' AND session_id != ?
+        AND last_heartbeat < ?
+    `).run(sessionId, tenMinutesAgo);
+
+    // Purge old read messages (>24h)
+    const twentyFourHoursAgo = new Date(Date.now() - 86400 * 1000).toISOString();
+    db.prepare(`
+        DELETE FROM agent_messages
+        WHERE created_at < ?
+        AND read = 1
+    `).run(twentyFourHoursAgo);
+
+    // Purge unread messages to stopped sessions older than 24h
+    db.prepare(`
+        DELETE FROM agent_messages
+        WHERE created_at < ?
+        AND read = 0
+        AND recipient_session_id IN (
+            SELECT session_id FROM agent_sessions WHERE status = 'stopped'
+        )
+    `).run(twentyFourHoursAgo);
+}
+
 // ─── Polling ─────────────────────────────────────────────────────
 function startPolling(sessionId) {
     if (pollTimer) return;
@@ -117,7 +199,7 @@ function startPolling(sessionId) {
 
             if (messages.length === 0) return;
 
-            // Queue depth warning
+            // Queue depth warning (#11)
             const totalUnread = db.prepare(
                 "SELECT COUNT(*) as cnt FROM agent_messages WHERE recipient_session_id = ? AND read = 0"
             ).get(sessionId);
@@ -139,6 +221,7 @@ function startPolling(sessionId) {
                 `).get(sessionId, msg.sender_session_id, msg.sender_session_id, sessionId, sixtySecondsAgo);
 
                 if (recentCount.cnt > 10) {
+                    // Mark as read to prevent infinite retry loop (#2)
                     db.prepare(
                         "UPDATE agent_messages SET read = 1, read_at = ? WHERE message_id = ?"
                     ).run(now, msg.message_id);
@@ -149,7 +232,7 @@ function startPolling(sessionId) {
                     continue;
                 }
 
-                // 4. Route via session.send()
+                // 4. Route via session.send() — message marked read only on success (#5)
                 routeMessage(msg, now);
             }
         } catch (err) {
@@ -168,7 +251,7 @@ function stopPolling() {
 function routeMessage(msg, now) {
     const isReply = msg.original_message_id !== null;
 
-    // Check if this is a reply to a message WE sent
+    // Check if this is a reply to a message WE sent (vs a reply in someone else's thread)
     let isReplyToUs = false;
     if (isReply) {
         const originalMsg = db.prepare(
@@ -194,7 +277,7 @@ function routeMessage(msg, now) {
             `The other agent has processed your request and sent back this response.\n\n` +
             `## What to do:\n` +
             `1. Process the reply content above — it contains the answer/result you asked for.\n` +
-            `2. If this was requested by the user, relay the relevant information to them.\n` +
+            `2. If this was requested by the user, relay the relevant information to them (via Telegram or directly).\n` +
             `3. If this was a background delegation, incorporate the result into your current work.\n` +
             `4. If you need to follow up, use reply_to_message(message_id=${msg.message_id}, content="...") to continue the thread.\n` +
             `5. Do NOT re-delegate this to another agent — this is YOUR reply to process.\n`;
@@ -226,10 +309,10 @@ function routeMessage(msg, now) {
             `- Include message_id (${msg.message_id}) in the agent's prompt so it can reply via reply_to_message\n\n` +
             `## STEP 2: Reply\n` +
             `- The delegated agent should use reply_to_message(message_id=${msg.message_id}, content="...") to send the response back\n` +
-            `- Do NOT reply via other channels — use the mesh reply mechanism\n`;
+            `- Do NOT reply via Telegram — use the mesh reply mechanism\n`;
     }
 
-    // Mark read AFTER successful send — if send fails, message stays unread for retry
+    // Mark read AFTER successful send (#5) — if send fails, message stays unread for retry
     setTimeout(() => {
         session.send({ prompt, mode: "immediate" }).then(() => {
             db.prepare(
@@ -237,6 +320,7 @@ function routeMessage(msg, now) {
             ).run(now, msg.message_id);
         }).catch((err) => {
             session.log(`agent-mesh routing error for message ${msg.message_id}: ${err.message}`, { level: "warning" });
+            // Message stays unread — will retry next poll cycle
         });
     }, 0);
 }
@@ -245,93 +329,47 @@ function routeMessage(msg, now) {
 const session = await joinSession({
     hooks: {
         onSessionStart: async (input, invocation) => {
-            currentSessionId = invocation.sessionId;
-            const cwd = input.cwd || process.cwd();
-            // Walk up to find git repo root, fallback to cwd basename
-            let repoRoot = cwd;
-            let searchDir = cwd;
-            while (searchDir) {
-                if (existsSync(join(searchDir, ".git"))) {
-                    repoRoot = searchDir;
-                    break;
-                }
-                const parent = dirname(searchDir);
-                if (parent === searchDir) break;
-                searchDir = parent;
-            }
-            const repo = repoRoot.split(/[\\/]/).pop() || "unknown";
-            const now = new Date().toISOString();
-
-            // Derive agent description from copilot-instructions.md (best-effort)
-            let agentDescription = repo;
-            try {
-                const instrPath = join(cwd, ".github", "copilot-instructions.md");
-                if (existsSync(instrPath)) {
-                    const firstLine = readFileSync(instrPath, "utf-8")
-                        .split("\n")
-                        .find((l) => l.trim());
-                    if (firstLine)
-                        agentDescription = firstLine
-                            .replace(/^#+\s*/, "")
-                            .trim()
-                            .slice(0, 200);
-                }
-            } catch {
-                /* best-effort */
+            // Registration + polling already started at load time.
+            // Re-register with hook-provided cwd if it differs from process.cwd()
+            // (belt-and-suspenders — ensures data matches the CLI's actual context).
+            if (input.cwd && input.cwd !== process.cwd()) {
+                const { repo, agentDescription } = (() => {
+                    let repoRoot = input.cwd;
+                    let searchDir = input.cwd;
+                    while (searchDir) {
+                        if (existsSync(join(searchDir, ".git"))) {
+                            repoRoot = searchDir;
+                            break;
+                        }
+                        const parent = dirname(searchDir);
+                        if (parent === searchDir) break;
+                        searchDir = parent;
+                    }
+                    const repo = repoRoot.split(/[\\/]/).pop() || "unknown";
+                    let desc = repo;
+                    try {
+                        const instrPath = join(input.cwd, ".github", "copilot-instructions.md");
+                        if (existsSync(instrPath)) {
+                            const firstLine = readFileSync(instrPath, "utf-8")
+                                .split("\n")
+                                .find((l) => l.trim());
+                            if (firstLine) desc = firstLine.replace(/^#+\s*/, "").trim().slice(0, 200);
+                        }
+                    } catch { /* best-effort */ }
+                    return { repo, agentDescription: desc };
+                })();
+                registerSession(currentSessionId, input.cwd, repo, agentDescription);
             }
 
-            // AUTO-REGISTER in the mesh
-            db.prepare(`
-                INSERT INTO agent_sessions (session_id, agent_name, agent_description, cwd, repo, status, registered_at, last_heartbeat)
-                VALUES (?, ?, ?, ?, ?, 'active', ?, ?)
-                ON CONFLICT(session_id) DO UPDATE SET
-                    agent_name = excluded.agent_name,
-                    agent_description = excluded.agent_description,
-                    cwd = excluded.cwd,
-                    repo = excluded.repo,
-                    status = 'active',
-                    last_heartbeat = excluded.last_heartbeat
-            `).run(currentSessionId, repo, agentDescription, cwd, repo, now, now);
-
-            // Clean up stale sessions (no heartbeat in 10+ minutes)
-            const tenMinutesAgo = new Date(Date.now() - 600 * 1000).toISOString();
-            db.prepare(`
-                UPDATE agent_sessions SET status = 'stopped'
-                WHERE status = 'active' AND session_id != ?
-                AND last_heartbeat < ?
-            `).run(currentSessionId, tenMinutesAgo);
-
-            // Purge old read messages (>24h)
-            const twentyFourHoursAgo = new Date(Date.now() - 86400 * 1000).toISOString();
-            db.prepare(`
-                DELETE FROM agent_messages
-                WHERE created_at < ?
-                AND read = 1
-            `).run(twentyFourHoursAgo);
-
-            // Purge unread messages to stopped sessions older than 24h
-            db.prepare(`
-                DELETE FROM agent_messages
-                WHERE created_at < ?
-                AND read = 0
-                AND recipient_session_id IN (
-                    SELECT session_id FROM agent_sessions WHERE status = 'stopped'
-                )
-            `).run(twentyFourHoursAgo);
-
-            // Start polling
-            startPolling(currentSessionId);
-
-            await session.log(
-                `🌐 Agent mesh: registered as "${repo}" — polling every ${POLL_INTERVAL_MS / 1000}s`
-            );
-
-            // Enumerate active peers for cross-agent awareness
+            // Enumerate active peers with descriptions for cross-agent awareness
             const peerSessions = db
                 .prepare(
                     "SELECT repo, agent_name, agent_description FROM agent_sessions WHERE status = 'active' AND session_id != ? ORDER BY repo"
                 )
                 .all(currentSessionId);
+
+            const currentReg = db.prepare("SELECT repo FROM agent_sessions WHERE session_id = ?").get(currentSessionId);
+            const myRepo = currentReg?.repo || "unknown";
 
             let peerContext = "";
             if (peerSessions.length > 0) {
@@ -348,7 +386,7 @@ const session = await joinSession({
 
             return {
                 additionalContext:
-                    `You are connected to the agent mesh as "${repo}".${peerContext}\n\n` +
+                    `You are connected to the agent mesh as "${myRepo}".${peerContext}\n\n` +
                     `Incoming messages are auto-received every ${POLL_INTERVAL_MS / 1000}s and routed to you for delegation.`,
             };
         },
@@ -409,11 +447,13 @@ const session = await joinSession({
                         `• 🟢 Active agents can receive messages immediately via send_message(workspace="<repo>").\n` +
                         `• ⚫ Stopped agents are offline — messages queue but won't be delivered until they restart.\n` +
                         `• Use workspace names (repo column) as stable identifiers — session IDs change on restart.\n` +
+                        `• Common workspaces: "msix-home" (Hector's Microsoft work/sales agent), "rocha-family" (family assistant).\n` +
                         `• To delegate: send_message(workspace="<name>", content="<your request>"). Reply comes back automatically.`,
                 };
             }
 
             if (toolName === "get_message") {
+                // Check if the message has replies — if so, add context about processing the reply
                 const resultText = typeof toolResult === "string"
                     ? toolResult
                     : toolResult?.textResultForLlm || "";
@@ -452,7 +492,7 @@ const session = await joinSession({
                     workspace: {
                         type: "string",
                         description:
-                            "Target workspace/repo name (e.g., 'my-app', 'api-server'). " +
+                            "Target workspace/repo name (e.g., 'explainer-3d', 'rocha-family'). " +
                             "Resolves to the active session for that workspace. Use this OR recipient_session_id.",
                     },
                     content: {
@@ -474,7 +514,7 @@ const session = await joinSession({
                 let recipientSessionId = args.recipient_session_id;
                 let recipientName = null;
 
-                // Content size limit
+                // Content size limit (#8)
                 if (args.content.length > MAX_MESSAGE_SIZE) {
                     return {
                         textResultForLlm: `❌ Message too large (${args.content.length} chars). Maximum is ${MAX_MESSAGE_SIZE} characters (~10KB).`,
@@ -534,7 +574,7 @@ const session = await joinSession({
                     };
                 }
 
-                // Prevent self-messaging
+                // Prevent self-messaging (#4)
                 if (recipientSessionId === senderSessionId) {
                     return {
                         textResultForLlm: "❌ Cannot send a message to yourself — this would create a routing loop.",
@@ -638,7 +678,7 @@ const session = await joinSession({
                 const senderSessionId = invocation.sessionId;
                 const now = new Date().toISOString();
 
-                // Content size limit
+                // Content size limit (#8)
                 if (args.content.length > MAX_MESSAGE_SIZE) {
                     return {
                         textResultForLlm: `❌ Reply too large (${args.content.length} chars). Maximum is ${MAX_MESSAGE_SIZE} characters (~10KB).`,
@@ -813,3 +853,18 @@ const session = await joinSession({
         },
     ],
 });
+
+// ─── EARLY REGISTRATION — register immediately at load time ─────
+// session.sessionId is available right after joinSession() returns,
+// so we register in the mesh NOW instead of waiting for onSessionStart
+// (which only fires when the first user message arrives).
+{
+    currentSessionId = session.sessionId;
+    const { cwd, repo, agentDescription } = deriveSessionContext();
+    registerSession(currentSessionId, cwd, repo, agentDescription);
+    cleanupStaleData(currentSessionId);
+    startPolling(currentSessionId);
+    await session.log(
+        `🌐 Agent mesh: registered as "${repo}" — polling every ${POLL_INTERVAL_MS / 1000}s (early registration)`
+    );
+}
