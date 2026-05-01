@@ -1,0 +1,25 @@
+{
+  "name": "agent-mesh",
+  "version": "1.0.0",
+  "description": "Cross-session agent communication for GitHub Copilot CLI — lightweight IPC mesh using SQLite",
+  "type": "module",
+  "main": "extension.mjs",
+  "license": "MIT",
+  "author": "htekdev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/htekdev/agent-mesh.git"
+  },
+  "keywords": [
+    "copilot-cli",
+    "extension",
+    "agent-mesh",
+    "ipc",
+    "sqlite",
+    "multi-agent",
+    "cross-session"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

@@ -1,0 +1,11 @@
+# SQLite database (created at runtime)
+agent-mesh.db
+agent-mesh.db-wal
+agent-mesh.db-shm
+
+# Node
+node_modules/
+
+# OS
+.DS_Store
+Thumbs.db
