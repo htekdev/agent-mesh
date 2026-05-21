@@ -74,7 +74,7 @@ After restarting, you should see in the CLI output:
 🌐 Agent mesh: registered as "my-repo" — polling every 10s (early registration)
 ```
 
-And the `get_agents`, `send_message`, `reply_to_message`, and `get_message` tools will be available.
+And the `get_agents`, `send_message`, `reply_to_message`, `get_message`, and `spawn_agent` tools will be available.
 
 ## Tools
 
@@ -275,6 +275,21 @@ The extension uses Copilot CLI extension hooks for lifecycle management and cont
 | `onSessionEnd` | Stop polling, mark session as stopped |
 | `onPostToolUse` | Inject contextual guidance after tool calls (e.g., "don't wait for replies, they arrive automatically") |
 
+### `spawn_agent`
+
+Launch a new headless Copilot CLI session in the specified folder. Uses the bundled `spawn-copilot.ps1` script (Windows/PowerShell). Useful for dynamically spinning up agents in other repos from within the mesh.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `folder` | `string` | **Yes** | The directory path to spawn a Copilot session in |
+
+**Example:**
+```
+spawn_agent(folder="C:/repos/my-api")
+```
+
+> **Note:** `spawn_agent` requires PowerShell (`pwsh`) and is designed for Windows. On macOS/Linux, you can adapt the bundled `spawn-copilot.ps1` or launch sessions manually.
+
 ## Addressing
 
 Sessions can be addressed in two ways:
@@ -300,7 +315,7 @@ If no instructions file exists, the workspace name is used as the description.
 ## FAQ
 
 **Q: Do I need to install any npm packages?**
-No. The extension uses only Node.js built-in modules (`node:sqlite`, `node:path`, `node:fs`, `node:url`) and the `@github/copilot-sdk/extension` package that ships with Copilot CLI.
+No. The extension uses only Node.js built-in modules (`node:sqlite`, `node:path`, `node:fs`, `node:url`, `node:child_process`) and the `@github/copilot-sdk/extension` package that ships with Copilot CLI.
 
 **Q: What happens if the recipient session is offline?**
 The message is stored in the database. If the session comes back online within 24 hours, it will pick up the message. After 24 hours, unread messages to stopped sessions are purged.
@@ -316,7 +331,7 @@ The workspace-based addressing (`send_message(workspace="...")`) resolves to the
 
 ## Contributing
 
-Issues and PRs welcome. This is a simple, single-file extension — the entire implementation is in `extension.mjs`.
+Issues and PRs welcome. This is a simple extension — the core implementation is in `extension.mjs` with a helper script `spawn-copilot.ps1` for spawning headless sessions.
 
 ## License
 
