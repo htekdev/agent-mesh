@@ -5,8 +5,9 @@
 // All sessions currently trusted equally (same user, same machine). (#12)
 
 import { joinSession } from "@github/copilot-sdk/extension";
-import { join, dirname } from "node:path";
-import { mkdirSync, existsSync, readFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { join, dirname, resolve as resolvePath } from "node:path";
+import { mkdirSync, existsSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 // ─── Graceful fallback if node:sqlite unavailable (Node < 22) ────
@@ -36,6 +37,7 @@ const MAX_MESSAGE_SIZE = 10240; // 10KB content limit per message (#8)
 // DB co-located with the extension file itself
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DB_PATH = join(__dirname, "agent-mesh.db");
+const SPAWN_COPILOT_SCRIPT_PATH = join(__dirname, "spawn-copilot.ps1");
 
 // ─── Database Setup ──────────────────────────────────────────────
 const db = new DatabaseSync(DB_PATH);
@@ -148,15 +150,34 @@ function cleanupStaleData(sessionId) {
         AND last_heartbeat < ?
     `).run(sessionId, tenMinutesAgo);
 
-    // Purge old read messages (>24h)
     const twentyFourHoursAgo = new Date(Date.now() - 86400 * 1000).toISOString();
+
+    // Delete replies FIRST (they reference originals via original_message_id FK)
+    db.prepare(`
+        DELETE FROM agent_messages
+        WHERE original_message_id IS NOT NULL
+        AND created_at < ?
+        AND read = 1
+    `).run(twentyFourHoursAgo);
+
+    // Now safe to delete originals (no FK references pointing at them)
     db.prepare(`
         DELETE FROM agent_messages
         WHERE created_at < ?
         AND read = 1
     `).run(twentyFourHoursAgo);
 
-    // Purge unread messages to stopped sessions older than 24h
+    // Purge unread messages to stopped sessions older than 24h (replies first)
+    db.prepare(`
+        DELETE FROM agent_messages
+        WHERE original_message_id IS NOT NULL
+        AND created_at < ?
+        AND read = 0
+        AND recipient_session_id IN (
+            SELECT session_id FROM agent_sessions WHERE status = 'stopped'
+        )
+    `).run(twentyFourHoursAgo);
+
     db.prepare(`
         DELETE FROM agent_messages
         WHERE created_at < ?
@@ -475,6 +496,95 @@ const session = await joinSession({
     },
 
     tools: [
+        // ─── spawn_agent ────────────────────────────────────────
+        {
+            name: "spawn_agent",
+            description:
+                "Launch a new headless Copilot CLI session in the specified folder using the bundled spawn-copilot.ps1 script.",
+            parameters: {
+                type: "object",
+                properties: {
+                    folder: {
+                        type: "string",
+                        description: "The directory path to spawn a Copilot session in",
+                    },
+                },
+                required: ["folder"],
+            },
+            handler: async (args) => {
+                const requestedFolder = String(args.folder || "").trim();
+                if (!requestedFolder) {
+                    return {
+                        textResultForLlm: "❌ Missing required folder parameter.",
+                        resultType: "failure",
+                    };
+                }
+
+                const folderPath = resolvePath(requestedFolder);
+                if (!existsSync(folderPath)) {
+                    return {
+                        textResultForLlm: `❌ Folder not found: ${folderPath}`,
+                        resultType: "failure",
+                    };
+                }
+
+                try {
+                    if (!statSync(folderPath).isDirectory()) {
+                        return {
+                            textResultForLlm: `❌ Path is not a directory: ${folderPath}`,
+                            resultType: "failure",
+                        };
+                    }
+                } catch (error) {
+                    return {
+                        textResultForLlm: `❌ Unable to inspect path ${folderPath}: ${error.message}`,
+                        resultType: "failure",
+                    };
+                }
+
+                if (!existsSync(SPAWN_COPILOT_SCRIPT_PATH)) {
+                    return {
+                        textResultForLlm:
+                            `❌ Spawn script not found: ${SPAWN_COPILOT_SCRIPT_PATH}`,
+                        resultType: "failure",
+                    };
+                }
+
+                return await new Promise((resolve) => {
+                    execFile(
+                        "pwsh",
+                        [
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-File",
+                            SPAWN_COPILOT_SCRIPT_PATH,
+                            "-Folder",
+                            folderPath,
+                        ],
+                        { windowsHide: true },
+                        (error, stdout, stderr) => {
+                            if (error) {
+                                const details = String(stderr || stdout || error.message).trim();
+                                resolve({
+                                    textResultForLlm:
+                                        `❌ Failed to spawn Copilot session for ${folderPath}: ${details || "pwsh execution failed."}`,
+                                    resultType: "failure",
+                                });
+                                return;
+                            }
+
+                            resolve({
+                                textResultForLlm: `✅ Spawned Copilot session for ${folderPath}`,
+                                resultType: "success",
+                            });
+                        }
+                    );
+                });
+            },
+        },
+
         // ─── send_message ────────────────────────────────────────
         {
             name: "send_message",
@@ -862,7 +972,7 @@ const session = await joinSession({
     currentSessionId = session.sessionId;
     const { cwd, repo, agentDescription } = deriveSessionContext();
     registerSession(currentSessionId, cwd, repo, agentDescription);
-    cleanupStaleData(currentSessionId);
+    try { cleanupStaleData(currentSessionId); } catch { /* non-fatal */ }
     startPolling(currentSessionId);
     await session.log(
         `🌐 Agent mesh: registered as "${repo}" — polling every ${POLL_INTERVAL_MS / 1000}s (early registration)`
