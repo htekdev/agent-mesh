@@ -81,6 +81,118 @@ db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_recipient ON agent_messages(rec
 db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_sender ON agent_messages(sender_session_id)`);
 db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_original ON agent_messages(original_message_id)`);
 
+// ─── Cached Prepared Statements ──────────────────────────────────
+// Pre-compiled once at load time — avoids repeated db.prepare() overhead
+// on every poll cycle (every 10s) and every tool invocation.
+const stmts = {
+    // Session management
+    getSessionName: db.prepare("SELECT agent_name FROM agent_sessions WHERE session_id = ?"),
+    getUsedNames: db.prepare("SELECT agent_name FROM agent_sessions WHERE session_id != ? AND agent_name IS NOT NULL"),
+    upsertSession: db.prepare(`
+        INSERT INTO agent_sessions (session_id, agent_name, agent_description, cwd, repo, status, registered_at, last_heartbeat)
+        VALUES (?, ?, ?, ?, ?, 'active', ?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET
+            agent_name = excluded.agent_name,
+            agent_description = excluded.agent_description,
+            cwd = excluded.cwd,
+            repo = excluded.repo,
+            status = 'active',
+            last_heartbeat = excluded.last_heartbeat
+    `),
+    markSessionStopped: db.prepare("UPDATE agent_sessions SET status = 'stopped' WHERE session_id = ?"),
+    markStaleSessions: db.prepare(`
+        UPDATE agent_sessions SET status = 'stopped'
+        WHERE status = 'active' AND session_id != ? AND last_heartbeat < ?
+    `),
+    getSessionInfo: db.prepare("SELECT repo, agent_name FROM agent_sessions WHERE session_id = ?"),
+    getActivePeers: db.prepare("SELECT repo, agent_name, agent_description FROM agent_sessions WHERE status = 'active' AND session_id != ? ORDER BY repo"),
+
+    // Polling
+    heartbeat: db.prepare("UPDATE agent_sessions SET last_heartbeat = ? WHERE session_id = ?"),
+    fetchUnreadMessages: db.prepare(`
+        SELECT m.*, s.agent_name as sender_name, s.repo as sender_repo
+        FROM agent_messages m
+        LEFT JOIN agent_sessions s ON m.sender_session_id = s.session_id
+        WHERE m.recipient_session_id = ? AND m.read = 0
+        AND (m.expires_at IS NULL OR m.expires_at > ?)
+        ORDER BY
+            CASE m.priority
+                WHEN 'urgent' THEN 0
+                WHEN 'high' THEN 1
+                WHEN 'normal' THEN 2
+                WHEN 'low' THEN 3
+            END,
+            m.created_at ASC
+        LIMIT ?
+    `),
+    countUnreadMessages: db.prepare("SELECT COUNT(*) as cnt FROM agent_messages WHERE recipient_session_id = ? AND read = 0"),
+    countRecentPairMessages: db.prepare(`
+        SELECT COUNT(*) as cnt FROM agent_messages
+        WHERE ((sender_session_id = ? AND recipient_session_id = ?)
+            OR (sender_session_id = ? AND recipient_session_id = ?))
+        AND created_at > ?
+    `),
+    markMessageRead: db.prepare("UPDATE agent_messages SET read = 1, read_at = ? WHERE message_id = ?"),
+    getMessageSender: db.prepare("SELECT sender_session_id FROM agent_messages WHERE message_id = ?"),
+
+    // Cleanup
+    deleteOldReadMessages: db.prepare("DELETE FROM agent_messages WHERE created_at < ? AND read = 1"),
+    deleteOrphanedUnreadMessages: db.prepare(`
+        DELETE FROM agent_messages
+        WHERE created_at < ?
+        AND read = 0
+        AND recipient_session_id IN (
+            SELECT session_id FROM agent_sessions WHERE status = 'stopped'
+        )
+    `),
+
+    // send_message
+    resolveWorkspace: db.prepare(`
+        SELECT session_id, agent_name, status FROM agent_sessions
+        WHERE repo = ? AND status = 'active'
+        ORDER BY last_heartbeat DESC LIMIT 1
+    `),
+    resolveWorkspaceStopped: db.prepare(`
+        SELECT agent_name, repo FROM agent_sessions
+        WHERE repo = ? AND status = 'stopped'
+        ORDER BY last_heartbeat DESC LIMIT 1
+    `),
+    listAllSessions: db.prepare("SELECT repo, agent_name, status FROM agent_sessions ORDER BY status, repo"),
+    getRecipient: db.prepare("SELECT agent_name, status FROM agent_sessions WHERE session_id = ?"),
+    getRecentThread: db.prepare(`
+        SELECT message_id FROM agent_messages
+        WHERE sender_session_id = ? AND recipient_session_id = ?
+        AND created_at > ?
+        ORDER BY created_at DESC LIMIT 1
+    `),
+    insertMessage: db.prepare(`
+        INSERT INTO agent_messages (sender_session_id, recipient_session_id, content, original_message_id, priority, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+    `),
+
+    // reply_to_message
+    getOriginalMessage: db.prepare("SELECT sender_session_id, priority FROM agent_messages WHERE message_id = ?"),
+
+    // get_message
+    fetchMessage: db.prepare(`
+        SELECT m.*, s.agent_name as sender_name
+        FROM agent_messages m
+        LEFT JOIN agent_sessions s ON m.sender_session_id = s.session_id
+        WHERE m.message_id = ?
+    `),
+    fetchReplies: db.prepare(`
+        SELECT m.*, s.agent_name as sender_name
+        FROM agent_messages m
+        LEFT JOIN agent_sessions s ON m.sender_session_id = s.session_id
+        WHERE m.original_message_id = ?
+        ORDER BY m.created_at ASC
+    `),
+
+    // get_agents (dynamic WHERE — built at call time, not cacheable as-is)
+    getAgentsAll: db.prepare("SELECT session_id, agent_name, agent_description, repo, status, last_heartbeat FROM agent_sessions ORDER BY status ASC, last_heartbeat DESC"),
+    getAgentsByStatus: db.prepare("SELECT session_id, agent_name, agent_description, repo, status, last_heartbeat FROM agent_sessions WHERE status = ? ORDER BY status ASC, last_heartbeat DESC"),
+};
+
 // ─── State ───────────────────────────────────────────────────────
 let currentSessionId = null;
 let pollTimer = null;
@@ -126,45 +238,42 @@ function deriveSessionContext() {
 
 function registerSession(sessionId, cwd, repo, agentDescription) {
     const now = new Date().toISOString();
-    db.prepare(`
-        INSERT INTO agent_sessions (session_id, agent_name, agent_description, cwd, repo, status, registered_at, last_heartbeat)
-        VALUES (?, ?, ?, ?, ?, 'active', ?, ?)
-        ON CONFLICT(session_id) DO UPDATE SET
-            agent_name = excluded.agent_name,
-            agent_description = excluded.agent_description,
-            cwd = excluded.cwd,
-            repo = excluded.repo,
-            status = 'active',
-            last_heartbeat = excluded.last_heartbeat
-    `).run(sessionId, repo, agentDescription, cwd, repo, now, now);
+
+    // Keep an existing session name stable across re-registration.
+    const existingSession = stmts.getSessionName.get(sessionId);
+
+    let agentName = existingSession?.agent_name;
+
+    // Assign a unique name for brand-new sessions.
+    if (!agentName) {
+        const usedNames = new Set(
+            stmts.getUsedNames.all(sessionId).map((row) => row.agent_name)
+        );
+
+        agentName = repo;
+        if (usedNames.has(agentName)) {
+            let suffix = 1;
+            while (usedNames.has(`${repo} ${suffix}`)) {
+                suffix += 1;
+            }
+            agentName = `${repo} ${suffix}`;
+        }
+    }
+
+    stmts.upsertSession.run(sessionId, agentName, agentDescription, cwd, repo, now, now);
 }
 
 function cleanupStaleData(sessionId) {
     // Clean up stale sessions (no heartbeat in 10+ minutes)
     const tenMinutesAgo = new Date(Date.now() - 600 * 1000).toISOString();
-    db.prepare(`
-        UPDATE agent_sessions SET status = 'stopped'
-        WHERE status = 'active' AND session_id != ?
-        AND last_heartbeat < ?
-    `).run(sessionId, tenMinutesAgo);
+    stmts.markStaleSessions.run(sessionId, tenMinutesAgo);
 
     // Purge old read messages (>24h)
     const twentyFourHoursAgo = new Date(Date.now() - 86400 * 1000).toISOString();
-    db.prepare(`
-        DELETE FROM agent_messages
-        WHERE created_at < ?
-        AND read = 1
-    `).run(twentyFourHoursAgo);
+    stmts.deleteOldReadMessages.run(twentyFourHoursAgo);
 
     // Purge unread messages to stopped sessions older than 24h
-    db.prepare(`
-        DELETE FROM agent_messages
-        WHERE created_at < ?
-        AND read = 0
-        AND recipient_session_id IN (
-            SELECT session_id FROM agent_sessions WHERE status = 'stopped'
-        )
-    `).run(twentyFourHoursAgo);
+    stmts.deleteOrphanedUnreadMessages.run(twentyFourHoursAgo);
 }
 
 // ─── Polling ─────────────────────────────────────────────────────
@@ -175,34 +284,15 @@ function startPolling(sessionId) {
         try {
             // 1. Heartbeat
             const now = new Date().toISOString();
-            db.prepare(
-                "UPDATE agent_sessions SET last_heartbeat = ? WHERE session_id = ?"
-            ).run(now, sessionId);
+            stmts.heartbeat.run(now, sessionId);
 
             // 2. Check for unread messages (urgent first, then by creation time)
-            const messages = db.prepare(`
-                SELECT m.*, s.agent_name as sender_name, s.repo as sender_repo
-                FROM agent_messages m
-                LEFT JOIN agent_sessions s ON m.sender_session_id = s.session_id
-                WHERE m.recipient_session_id = ? AND m.read = 0
-                AND (m.expires_at IS NULL OR m.expires_at > ?)
-                ORDER BY
-                    CASE m.priority
-                        WHEN 'urgent' THEN 0
-                        WHEN 'high' THEN 1
-                        WHEN 'normal' THEN 2
-                        WHEN 'low' THEN 3
-                    END,
-                    m.created_at ASC
-                LIMIT ?
-            `).all(sessionId, now, MAX_MESSAGES_PER_POLL);
+            const messages = stmts.fetchUnreadMessages.all(sessionId, now, MAX_MESSAGES_PER_POLL);
 
             if (messages.length === 0) return;
 
             // Queue depth warning (#11)
-            const totalUnread = db.prepare(
-                "SELECT COUNT(*) as cnt FROM agent_messages WHERE recipient_session_id = ? AND read = 0"
-            ).get(sessionId);
+            const totalUnread = stmts.countUnreadMessages.get(sessionId);
             if (totalUnread.cnt > 50) {
                 console.warn(
                     `⚠️ agent-mesh: ${totalUnread.cnt} unread messages queued for this session — possible backlog`
@@ -213,18 +303,13 @@ function startPolling(sessionId) {
             for (const msg of messages) {
                 // Rate limit: >10 messages between same pair in 60s
                 const sixtySecondsAgo = new Date(Date.now() - 60 * 1000).toISOString();
-                const recentCount = db.prepare(`
-                    SELECT COUNT(*) as cnt FROM agent_messages
-                    WHERE ((sender_session_id = ? AND recipient_session_id = ?)
-                        OR (sender_session_id = ? AND recipient_session_id = ?))
-                    AND created_at > ?
-                `).get(sessionId, msg.sender_session_id, msg.sender_session_id, sessionId, sixtySecondsAgo);
+                const recentCount = stmts.countRecentPairMessages.get(
+                    sessionId, msg.sender_session_id, msg.sender_session_id, sessionId, sixtySecondsAgo
+                );
 
                 if (recentCount.cnt > 10) {
                     // Mark as read to prevent infinite retry loop (#2)
-                    db.prepare(
-                        "UPDATE agent_messages SET read = 1, read_at = ? WHERE message_id = ?"
-                    ).run(now, msg.message_id);
+                    stmts.markMessageRead.run(now, msg.message_id);
                     session.log(
                         `⚠️ Rate limit: >10 messages with ${msg.sender_name || msg.sender_session_id} in 60s. Dropping message ${msg.message_id}.`,
                         { level: "warning" }
@@ -254,9 +339,7 @@ function routeMessage(msg, now) {
     // Check if this is a reply to a message WE sent (vs a reply in someone else's thread)
     let isReplyToUs = false;
     if (isReply) {
-        const originalMsg = db.prepare(
-            "SELECT sender_session_id FROM agent_messages WHERE message_id = ?"
-        ).get(msg.original_message_id);
+        const originalMsg = stmts.getMessageSender.get(msg.original_message_id);
         isReplyToUs = originalMsg && originalMsg.sender_session_id === currentSessionId;
     }
 
@@ -315,9 +398,7 @@ function routeMessage(msg, now) {
     // Mark read AFTER successful send (#5) — if send fails, message stays unread for retry
     setTimeout(() => {
         session.send({ prompt, mode: "immediate" }).then(() => {
-            db.prepare(
-                "UPDATE agent_messages SET read = 1, read_at = ? WHERE message_id = ?"
-            ).run(now, msg.message_id);
+            stmts.markMessageRead.run(now, msg.message_id);
         }).catch((err) => {
             session.log(`agent-mesh routing error for message ${msg.message_id}: ${err.message}`, { level: "warning" });
             // Message stays unread — will retry next poll cycle
@@ -362,14 +443,11 @@ const session = await joinSession({
             }
 
             // Enumerate active peers with descriptions for cross-agent awareness
-            const peerSessions = db
-                .prepare(
-                    "SELECT repo, agent_name, agent_description FROM agent_sessions WHERE status = 'active' AND session_id != ? ORDER BY repo"
-                )
-                .all(currentSessionId);
+            const peerSessions = stmts.getActivePeers.all(currentSessionId);
 
-            const currentReg = db.prepare("SELECT repo FROM agent_sessions WHERE session_id = ?").get(currentSessionId);
+            const currentReg = stmts.getSessionInfo.get(currentSessionId);
             const myRepo = currentReg?.repo || "unknown";
+            const myAgentName = currentReg?.agent_name || myRepo;
 
             let peerContext = "";
             if (peerSessions.length > 0) {
@@ -386,7 +464,7 @@ const session = await joinSession({
 
             return {
                 additionalContext:
-                    `You are connected to the agent mesh as "${myRepo}".${peerContext}\n\n` +
+                    `You are connected to the agent mesh as "${myAgentName}" (workspace: "${myRepo}").${peerContext}\n\n` +
                     `Incoming messages are auto-received every ${POLL_INTERVAL_MS / 1000}s and routed to you for delegation.`,
             };
         },
@@ -396,9 +474,7 @@ const session = await joinSession({
 
             if (currentSessionId) {
                 try {
-                    db.prepare(
-                        "UPDATE agent_sessions SET status = 'stopped' WHERE session_id = ?"
-                    ).run(currentSessionId);
+                    stmts.markSessionStopped.run(currentSessionId);
                 } catch {
                     // Best-effort — session is ending anyway
                 }
@@ -524,22 +600,10 @@ const session = await joinSession({
 
                 // ─── Workspace-based resolution ──────────────────
                 if (args.workspace && !recipientSessionId) {
-                    const match = db
-                        .prepare(
-                            `SELECT session_id, agent_name, status FROM agent_sessions
-                             WHERE repo = ? AND status = 'active'
-                             ORDER BY last_heartbeat DESC LIMIT 1`
-                        )
-                        .get(args.workspace);
+                    const match = stmts.resolveWorkspace.get(args.workspace);
 
                     if (!match) {
-                        const stopped = db
-                            .prepare(
-                                `SELECT agent_name, repo FROM agent_sessions
-                                 WHERE repo = ? AND status = 'stopped'
-                                 ORDER BY last_heartbeat DESC LIMIT 1`
-                            )
-                            .get(args.workspace);
+                        const stopped = stmts.resolveWorkspaceStopped.get(args.workspace);
 
                         const hint = stopped
                             ? ` A previous session existed but is stopped. Open a CLI terminal in the ${args.workspace} repo to bring it online.`
@@ -548,11 +612,7 @@ const session = await joinSession({
                         return {
                             textResultForLlm:
                                 `❌ No active session found for workspace "${args.workspace}".${hint}\n\nAvailable workspaces:\n` +
-                                db
-                                    .prepare(
-                                        "SELECT repo, agent_name, status FROM agent_sessions ORDER BY status, repo"
-                                    )
-                                    .all()
+                                stmts.listAllSessions.all()
                                     .map(
                                         (s) =>
                                             `  ${s.status === "active" ? "🟢" : "⚫"} ${s.repo} (${s.agent_name})`
@@ -585,11 +645,7 @@ const session = await joinSession({
                 // ─── Verify recipient exists ─────────────────────
                 const recipient = recipientName
                     ? { agent_name: recipientName, status: "active" }
-                    : db
-                          .prepare(
-                              "SELECT agent_name, status FROM agent_sessions WHERE session_id = ?"
-                          )
-                          .get(recipientSessionId);
+                    : stmts.getRecipient.get(recipientSessionId);
 
                 if (!recipient) {
                     return {
@@ -601,32 +657,20 @@ const session = await joinSession({
                 // ─── Auto-thread follow-ups ──────────────────────
                 let originalMessageId = null;
                 const tenMinAgo = new Date(Date.now() - 600 * 1000).toISOString();
-                const recent = db
-                    .prepare(
-                        `SELECT message_id FROM agent_messages
-                         WHERE sender_session_id = ? AND recipient_session_id = ?
-                         AND created_at > ?
-                         ORDER BY created_at DESC LIMIT 1`
-                    )
-                    .get(senderSessionId, recipientSessionId, tenMinAgo);
+                const recent = stmts.getRecentThread.get(senderSessionId, recipientSessionId, tenMinAgo);
                 if (recent) {
                     originalMessageId = recent.message_id;
                 }
 
                 // ─── Insert message ──────────────────────────────
-                const result = db
-                    .prepare(
-                        `INSERT INTO agent_messages (sender_session_id, recipient_session_id, content, original_message_id, priority, created_at)
-                         VALUES (?, ?, ?, ?, ?, ?)`
-                    )
-                    .run(
-                        senderSessionId,
-                        recipientSessionId,
-                        args.content,
-                        originalMessageId,
-                        args.priority || "normal",
-                        now
-                    );
+                const result = stmts.insertMessage.run(
+                    senderSessionId,
+                    recipientSessionId,
+                    args.content,
+                    originalMessageId,
+                    args.priority || "normal",
+                    now
+                );
 
                 const messageId = result.lastInsertRowid;
                 const statusNote =
@@ -686,11 +730,7 @@ const session = await joinSession({
                     };
                 }
 
-                const original = db
-                    .prepare(
-                        "SELECT sender_session_id, priority FROM agent_messages WHERE message_id = ?"
-                    )
-                    .get(args.message_id);
+                const original = stmts.getOriginalMessage.get(args.message_id);
 
                 if (!original) {
                     return {
@@ -699,19 +739,14 @@ const session = await joinSession({
                     };
                 }
 
-                const result = db
-                    .prepare(
-                        `INSERT INTO agent_messages (sender_session_id, recipient_session_id, content, original_message_id, priority, created_at)
-                         VALUES (?, ?, ?, ?, ?, ?)`
-                    )
-                    .run(
-                        senderSessionId,
-                        original.sender_session_id,
-                        args.content,
-                        args.message_id,
-                        args.priority || original.priority,
-                        now
-                    );
+                const result = stmts.insertMessage.run(
+                    senderSessionId,
+                    original.sender_session_id,
+                    args.content,
+                    args.message_id,
+                    args.priority || original.priority,
+                    now
+                );
 
                 return {
                     textResultForLlm:
@@ -738,14 +773,7 @@ const session = await joinSession({
                 required: ["message_id"],
             },
             handler: async (args, invocation) => {
-                const msg = db
-                    .prepare(
-                        `SELECT m.*, s.agent_name as sender_name
-                         FROM agent_messages m
-                         LEFT JOIN agent_sessions s ON m.sender_session_id = s.session_id
-                         WHERE m.message_id = ?`
-                    )
-                    .get(args.message_id);
+                const msg = stmts.fetchMessage.get(args.message_id);
 
                 if (!msg) {
                     return {
@@ -755,15 +783,7 @@ const session = await joinSession({
                 }
 
                 // Also fetch any replies
-                const replies = db
-                    .prepare(
-                        `SELECT m.*, s.agent_name as sender_name
-                         FROM agent_messages m
-                         LEFT JOIN agent_sessions s ON m.sender_session_id = s.session_id
-                         WHERE m.original_message_id = ?
-                         ORDER BY m.created_at ASC`
-                    )
-                    .all(args.message_id);
+                const replies = stmts.fetchReplies.all(args.message_id);
 
                 let result =
                     `📨 Message ${msg.message_id}:\n` +
@@ -806,16 +826,9 @@ const session = await joinSession({
                 },
             },
             handler: async (args, invocation) => {
-                let query = "SELECT * FROM agent_sessions";
-                const params = [];
-
-                if (args.status && args.status !== "all") {
-                    query += " WHERE status = ?";
-                    params.push(args.status);
-                }
-                query += " ORDER BY status ASC, last_heartbeat DESC";
-
-                const sessions = db.prepare(query).all(...params);
+                const sessions = (args.status && args.status !== "all")
+                    ? stmts.getAgentsByStatus.all(args.status)
+                    : stmts.getAgentsAll.all();
 
                 if (sessions.length === 0) {
                     return "No agents registered in the mesh yet. Other sessions will auto-register when they start.";
@@ -862,9 +875,11 @@ const session = await joinSession({
     currentSessionId = session.sessionId;
     const { cwd, repo, agentDescription } = deriveSessionContext();
     registerSession(currentSessionId, cwd, repo, agentDescription);
+    const currentReg = stmts.getSessionName.get(currentSessionId);
+    const myAgentName = currentReg?.agent_name || repo;
     cleanupStaleData(currentSessionId);
     startPolling(currentSessionId);
     await session.log(
-        `🌐 Agent mesh: registered as "${repo}" — polling every ${POLL_INTERVAL_MS / 1000}s (early registration)`
+        `🌐 Agent mesh: registered as "${myAgentName}" (workspace: "${repo}") — polling every ${POLL_INTERVAL_MS / 1000}s (early registration)`
     );
 }
