@@ -80,6 +80,10 @@ db.exec(`
 db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_recipient ON agent_messages(recipient_session_id, read)`);
 db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_sender ON agent_messages(sender_session_id)`);
 db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_original ON agent_messages(original_message_id)`);
+// Composite index for the rate-limit query (countRecentPairMessages) which filters on
+// sender + recipient + created_at inside the hot poll loop. Without this, SQLite falls
+// back to the single-column idx_messages_sender and then scans for the other conditions.
+db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_pair_time ON agent_messages(sender_session_id, recipient_session_id, created_at)`);
 
 // ─── Cached Prepared Statements ──────────────────────────────────
 // Pre-compiled once at load time — avoids repeated db.prepare() overhead
@@ -300,9 +304,10 @@ function startPolling(sessionId) {
             }
 
             // 3. Process messages
+            // Compute once — identical for all messages in this batch (#perf)
+            const sixtySecondsAgo = new Date(Date.now() - 60 * 1000).toISOString();
             for (const msg of messages) {
                 // Rate limit: >10 messages between same pair in 60s
-                const sixtySecondsAgo = new Date(Date.now() - 60 * 1000).toISOString();
                 const recentCount = stmts.countRecentPairMessages.get(
                     sessionId, msg.sender_session_id, msg.sender_session_id, sessionId, sixtySecondsAgo
                 );
