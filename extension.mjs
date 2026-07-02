@@ -84,6 +84,11 @@ db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_original ON agent_messages(orig
 // sender + recipient + created_at inside the hot poll loop. Without this, SQLite falls
 // back to the single-column idx_messages_sender and then scans for the other conditions.
 db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_pair_time ON agent_messages(sender_session_id, recipient_session_id, created_at)`);
+// Index for cleanup queries (deleteOldReadMessages, deleteOrphanedUnreadMessages) which
+// filter by created_at. Without this, both DELETEs do a full table scan on every startup.
+// The (created_at, read) composite also covers the `AND read = 1` predicate in the first
+// cleanup query as a partial filter, avoiding a separate lookup.
+db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_created_at ON agent_messages(created_at, read)`);
 
 // ─── Cached Prepared Statements ──────────────────────────────────
 // Pre-compiled once at load time — avoids repeated db.prepare() overhead
