@@ -83,6 +83,44 @@ db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_recipient ON agent_messages(rec
 db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_sender ON agent_messages(sender_session_id)`);
 db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_original ON agent_messages(original_message_id)`);
 
+// ─── Prepared Statements (hot-path cache) ────────────────────────
+// Compiled once at load time to avoid repeated SQL parsing in the poll
+// loop (runs every 10 s) and in routeMessage (called per message).
+const stmtHeartbeat = db.prepare(
+    "UPDATE agent_sessions SET last_heartbeat = ? WHERE session_id = ?"
+);
+const stmtFetchUnread = db.prepare(`
+    SELECT m.*, s.agent_name as sender_name, s.repo as sender_repo
+    FROM agent_messages m
+    LEFT JOIN agent_sessions s ON m.sender_session_id = s.session_id
+    WHERE m.recipient_session_id = ? AND m.read = 0
+    AND (m.expires_at IS NULL OR m.expires_at > ?)
+    ORDER BY
+        CASE m.priority
+            WHEN 'urgent' THEN 0
+            WHEN 'high' THEN 1
+            WHEN 'normal' THEN 2
+            WHEN 'low' THEN 3
+        END,
+        m.created_at ASC
+    LIMIT ?
+`);
+const stmtCountUnread = db.prepare(
+    "SELECT COUNT(*) as cnt FROM agent_messages WHERE recipient_session_id = ? AND read = 0"
+);
+const stmtCountRecentPair = db.prepare(`
+    SELECT COUNT(*) as cnt FROM agent_messages
+    WHERE ((sender_session_id = ? AND recipient_session_id = ?)
+        OR (sender_session_id = ? AND recipient_session_id = ?))
+    AND created_at > ?
+`);
+const stmtMarkRead = db.prepare(
+    "UPDATE agent_messages SET read = 1, read_at = ? WHERE message_id = ?"
+);
+const stmtGetMessageSender = db.prepare(
+    "SELECT sender_session_id FROM agent_messages WHERE message_id = ?"
+);
+
 // ─── State ───────────────────────────────────────────────────────
 let currentSessionId = null;
 let pollTimer = null;
@@ -196,56 +234,37 @@ function startPolling(sessionId) {
         try {
             // 1. Heartbeat
             const now = new Date().toISOString();
-            db.prepare(
-                "UPDATE agent_sessions SET last_heartbeat = ? WHERE session_id = ?"
-            ).run(now, sessionId);
+            stmtHeartbeat.run(now, sessionId);
 
             // 2. Check for unread messages (urgent first, then by creation time)
-            const messages = db.prepare(`
-                SELECT m.*, s.agent_name as sender_name, s.repo as sender_repo
-                FROM agent_messages m
-                LEFT JOIN agent_sessions s ON m.sender_session_id = s.session_id
-                WHERE m.recipient_session_id = ? AND m.read = 0
-                AND (m.expires_at IS NULL OR m.expires_at > ?)
-                ORDER BY
-                    CASE m.priority
-                        WHEN 'urgent' THEN 0
-                        WHEN 'high' THEN 1
-                        WHEN 'normal' THEN 2
-                        WHEN 'low' THEN 3
-                    END,
-                    m.created_at ASC
-                LIMIT ?
-            `).all(sessionId, now, MAX_MESSAGES_PER_POLL);
+            const messages = stmtFetchUnread.all(sessionId, now, MAX_MESSAGES_PER_POLL);
 
             if (messages.length === 0) return;
 
-            // Queue depth warning (#11)
-            const totalUnread = db.prepare(
-                "SELECT COUNT(*) as cnt FROM agent_messages WHERE recipient_session_id = ? AND read = 0"
-            ).get(sessionId);
-            if (totalUnread.cnt > 50) {
-                console.warn(
-                    `⚠️ agent-mesh: ${totalUnread.cnt} unread messages queued for this session — possible backlog`
-                );
+            // Queue depth warning (#11) — only check when the batch is full; if we got
+            // fewer messages than the limit we already fetched all of them, so the total
+            // can't reach the warning threshold of 50.
+            if (messages.length === MAX_MESSAGES_PER_POLL) {
+                const totalUnread = stmtCountUnread.get(sessionId);
+                if (totalUnread.cnt > 50) {
+                    console.warn(
+                        `⚠️ agent-mesh: ${totalUnread.cnt} unread messages queued for this session — possible backlog`
+                    );
+                }
             }
 
             // 3. Process messages
+            // Hoist loop-invariant timestamp — identical for every message in this batch.
+            const sixtySecondsAgo = new Date(Date.now() - 60 * 1000).toISOString();
             for (const msg of messages) {
                 // Rate limit: >10 messages between same pair in 60s
-                const sixtySecondsAgo = new Date(Date.now() - 60 * 1000).toISOString();
-                const recentCount = db.prepare(`
-                    SELECT COUNT(*) as cnt FROM agent_messages
-                    WHERE ((sender_session_id = ? AND recipient_session_id = ?)
-                        OR (sender_session_id = ? AND recipient_session_id = ?))
-                    AND created_at > ?
-                `).get(sessionId, msg.sender_session_id, msg.sender_session_id, sessionId, sixtySecondsAgo);
+                const recentCount = stmtCountRecentPair.get(
+                    sessionId, msg.sender_session_id, msg.sender_session_id, sessionId, sixtySecondsAgo
+                );
 
                 if (recentCount.cnt > 10) {
                     // Mark as read to prevent infinite retry loop (#2)
-                    db.prepare(
-                        "UPDATE agent_messages SET read = 1, read_at = ? WHERE message_id = ?"
-                    ).run(now, msg.message_id);
+                    stmtMarkRead.run(now, msg.message_id);
                     session.log(
                         `⚠️ Rate limit: >10 messages with ${msg.sender_name || msg.sender_session_id} in 60s. Dropping message ${msg.message_id}.`,
                         { level: "warning" }
@@ -275,9 +294,7 @@ function routeMessage(msg, now) {
     // Check if this is a reply to a message WE sent (vs a reply in someone else's thread)
     let isReplyToUs = false;
     if (isReply) {
-        const originalMsg = db.prepare(
-            "SELECT sender_session_id FROM agent_messages WHERE message_id = ?"
-        ).get(msg.original_message_id);
+        const originalMsg = stmtGetMessageSender.get(msg.original_message_id);
         isReplyToUs = originalMsg && originalMsg.sender_session_id === currentSessionId;
     }
 
@@ -336,9 +353,7 @@ function routeMessage(msg, now) {
     // Mark read AFTER successful send (#5) — if send fails, message stays unread for retry
     setTimeout(() => {
         session.send({ prompt, mode: "immediate" }).then(() => {
-            db.prepare(
-                "UPDATE agent_messages SET read = 1, read_at = ? WHERE message_id = ?"
-            ).run(now, msg.message_id);
+            stmtMarkRead.run(now, msg.message_id);
         }).catch((err) => {
             session.log(`agent-mesh routing error for message ${msg.message_id}: ${err.message}`, { level: "warning" });
             // Message stays unread — will retry next poll cycle
